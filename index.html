@@ -169,7 +169,7 @@ const API_BASE="https://api.openmetrolinx.com/OpenDataAPI/api/V1";
 const DEMO_KEY="30024739";
 // Metrolinx sends no CORS header, so a browser can't read it directly: requests go through a relay.
 // RELAY_URL is your own Cloudflare Worker (see relay/worker.js); ⚙ Relay overrides it per phone.
-const RELAY_URL="";
+const RELAY_URL="https://go-relay.mayooran-mahadevan.workers.dev";
 const API_ORIGIN="https://api.openmetrolinx.com";
 const getRelay=()=>{let r="";try{r=localStorage.getItem("le_relay")||""}catch(e){}r=(r||RELAY_URL).trim().replace(/\/+$/,"");return /^https:\/\/[^\s/]+/.test(r)?r:""};
 // route 0: own relay · 1: allorigins (free, often slow or down) · 2: direct (works only if Metrolinx ever adds CORS)
