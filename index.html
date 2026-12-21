@@ -167,9 +167,19 @@ const LE_TRIPS=[
 //                                           AtStationCode,NextStopCode,PrevStopCode,IsInMotion,ModifiedDate}
 const API_BASE="https://api.openmetrolinx.com/OpenDataAPI/api/V1";
 const DEMO_KEY="30024739";
-const PROXIES=["","https://corsproxy.io/?url=","https://api.allorigins.win/raw?url="];
+// Metrolinx sends no CORS header, so a browser can't read it directly: requests go through a relay.
+// RELAY_URL is your own Cloudflare Worker (see relay/worker.js); ⚙ Relay overrides it per phone.
+const RELAY_URL="https://go-relay.mayooran-mahadevan.workers.dev";
+const API_ORIGIN="https://api.openmetrolinx.com";
+const getRelay=()=>{let r="";try{r=localStorage.getItem("le_relay")||""}catch(e){}r=(r||RELAY_URL).trim().replace(/\/+$/,"");return /^https:\/\/[^\s/]+/.test(r)?r:""};
+// route 0: own relay · 1: allorigins (free, often slow or down) · 2: direct (works only if Metrolinx ever adds CORS)
+const routeUrl=(p,url)=>{
+  if(p===0){const r=getRelay();return r?r+url.slice(API_ORIGIN.length):null}
+  if(p===1)return "https://api.allorigins.win/raw?url="+encodeURIComponent(url+(url.includes("?")?"&":"?")+"_t="+Date.now());
+  return url;
+};
 const getKey=()=>{try{return localStorage.getItem("le_key")||DEMO_KEY}catch(e){return DEMO_KEY}};
-let proxyIdx=0; try{proxyIdx=Math.min(2,parseInt(localStorage.getItem("le_proxy")||"0")||0)}catch(e){}
+let proxyIdx=0; try{proxyIdx=Math.min(2,parseInt(localStorage.getItem("le_proxy2")||"0")||0)}catch(e){}
 try{ // v14: drop caches written by older builds
   if(localStorage.getItem("go_purge")!=="v14"){
     for(let i=localStorage.length-1;i>=0;i--){const k=localStorage.key(i);if(k&&(k.startsWith("go_j_")||k==="go_stops"))localStorage.removeItem(k)}
@@ -178,7 +188,7 @@ try{ // v14: drop caches written by older builds
 }catch(e){}
 
 const DIAG={};
-const ROUTE=["direct","proxy A","proxy B"];
+const ROUTE=["own relay","allorigins","direct"];
 const API_KEYS=["NextService","AllDepartures","Trips","Lines","SchJourneys"];
 async function fetchJson(url,timeout){
   const label=url.split("/api/V1/")[1].split("?")[0];
@@ -186,11 +196,10 @@ async function fetchJson(url,timeout){
   const tried=new Set();
   for(const p of [proxyIdx,0,1,2]){
     if(tried.has(p))continue; tried.add(p);
+    const u=routeUrl(p,url); if(!u)continue;
     const t0=Date.now(), rec={route:ROUTE[p],res:""}; d.tries.push(rec);
     let tm;
     try{
-      // proxies cache answers, so a proxied request carries a unique stamp to force a fresh one
-      const u=PROXIES[p]?PROXIES[p]+encodeURIComponent(url+(url.includes("?")?"&":"?")+"_t="+Date.now()):url;
       const ctrl=new AbortController(); tm=setTimeout(()=>ctrl.abort(),timeout||7000);
       const r=await fetch(u,{cache:"no-store",signal:ctrl.signal});
       if(r.status===204){clearTimeout(tm);rec.res="204 no content";rec.ms=Date.now()-t0;return {}}   // valid, empty answer
@@ -203,7 +212,7 @@ async function fetchJson(url,timeout){
       const ec=j.Metadata&&j.Metadata.ErrorCode;
       if(ec&&String(ec)!=="200"&&String(ec)!=="204")throw new Error("Metrolinx error "+ec+" "+String(j.Metadata.ErrorMessage||"").slice(0,40));
       rec.res="ok "+(txt.length>2048?Math.round(txt.length/1024)+" KB":txt.length+" B");rec.ms=Date.now()-t0;
-      proxyIdx=p; try{localStorage.setItem("le_proxy",String(p))}catch(e){}
+      proxyIdx=p; try{localStorage.setItem("le_proxy2",String(p))}catch(e){}
       return j;
     }catch(e){
       clearTimeout(tm);
@@ -820,7 +829,7 @@ function render(force){
           </select>
         </div>
         <div style="display:flex;align-items:center;gap:8px">
-          <span class="verstamp">v16</span>
+          <span class="verstamp">v17</span>
           <span class="miniclock">${clock}</span>
           <div class="live" style="color:${pillColor}"><span class="dot" style="background:${pillColor}"></span>${pill}</div>
         </div>
@@ -913,9 +922,9 @@ function render(force){
   if(S.diag){
     const hms=ms=>tTime(ms,true);
     const labs=Object.keys(DIAG).sort((a,b)=>DIAG[b].at-DIAG[a].at);
-    diagHtml=`<div class="diag"><b>Connection check</b> · build v16 · ${hms(Date.now())}<br>
+    diagHtml=`<div class="diag"><b>Connection check</b> · build v17 · ${hms(Date.now())}<br>
       timetable: ${esc(TT.src)}${TT.via?" via "+esc(TT.via):""}${TT.fetched?" · got "+hms(TT.fetched):""}${TT.err?" · error: "+esc(TT.err):""}<br>
-      live board: ${LIVE.ok?"ok · got "+hms(LIVE.updated):esc(LIVE.err)} · key: ${usingDemo?"shared demo":"your own"} · ${typeof navigator!=="undefined"&&navigator.onLine===false?"phone offline":"phone online"}
+      live board: ${LIVE.ok?"ok · got "+hms(LIVE.updated):esc(LIVE.err)} · key: ${usingDemo?"shared demo":"your own"} · relay: ${getRelay()?esc(getRelay().replace(/^https:\/\//,"")):"not set"} · ${typeof navigator!=="undefined"&&navigator.onLine===false?"phone offline":"phone online"}
       ${labs.map(l=>`<div class="dg"><u>${esc(l)}</u> · ${hms(DIAG[l].at)}<br>${DIAG[l].tries.map(t=>`${esc(t.route)}: ${esc(t.res||"waiting…")}${t.ms!==undefined?" ("+t.ms+" ms)":""}`).join("<br>")}${DIAG[l].note?"<br>→ "+esc(DIAG[l].note):""}${DIAG[l].stale?"<br>⚠ "+esc(DIAG[l].stale):""}</div>`).join("")}
       <button class="pastbtn" data-action="retrysched" style="margin-top:8px">Check again</button> <button class="pastbtn" data-action="diag" style="margin-top:8px">Close</button></div>`;
   }
@@ -941,9 +950,10 @@ function render(force){
         <button data-action="sim" data-t="${16*60+58}" data-mode="BACK" style="border:1px solid var(--line);background:${S.sim===16*60+58?"var(--ink)":"var(--card)"};color:${S.sim===16*60+58?"#fff":"var(--sub)"}">PM rush</button>
         ${S.sim!==null?'<button data-action="live" style="border:none;background:var(--amber);color:#1A1405">● Back to live</button>':""}
         <button data-action="diag" style="border:1px solid var(--line);background:var(--card);color:var(--sub)">Connection check</button>
+        <button data-action="relay" style="border:1px solid var(--line);background:var(--card);color:${getRelay()?"var(--sub)":"var(--red)"}">⚙ Relay${getRelay()?"":" (not set)"}</button>
         <button data-action="key" style="border:1px solid var(--line);background:var(--card);color:var(--sub)">⚙ API key${usingDemo?" (demo)":""}</button>
       </div>
-      <p class="disclaimer">Build v16 (2026-12-21). Every time on screen comes from Metrolinx's GO Open Data feed (the one behind gotracker.ca): today's timetable is re-checked on every launch and every 15 minutes; departures, delays, platforms and train positions every 20 seconds. If Metrolinx can't be reached the app says so and marks any fallback times <b>unverified</b>.${usingDemo?" Using the shared demo key — register a free key at api.openmetrolinx.com and add it via ⚙.":""}</p>
+      <p class="disclaimer">Build v17 (2026-12-21). Every time on screen comes from Metrolinx's GO Open Data feed (the one behind gotracker.ca): today's timetable is re-checked on every launch and every 15 minutes; departures, delays, platforms and train positions every 20 seconds. If Metrolinx can't be reached the app says so and marks any fallback times <b>unverified</b>.${usingDemo?" Using the shared demo key — register a free key at api.openmetrolinx.com and add it via ⚙.":""}</p>
     </div>`;
 
   // anchor: open the list at the last departed train, history hidden above
@@ -976,6 +986,11 @@ app.addEventListener("click",e=>{
   else if(a==="live"){S.sim=null;S.override=null;S.openId=null;S.needScroll=true;refreshLive(true)}
   else if(a==="diag"){S.diag=!S.diag;S.diagTop=true;if(!S.diag)S.needScroll=true}
   else if(a==="retry"||a==="retrysched"){TT.err="";loadTimetable(true);refreshLive(true);render(true);return}
+  else if(a==="relay"){
+    let cur="";try{cur=localStorage.getItem("le_relay")||""}catch(err){}
+    const v=prompt("Your relay URL (Cloudflare Worker, e.g. https://go-relay.yourname.workers.dev)\n\nLeave blank to use "+(RELAY_URL?"the built-in relay":"the free public relay only")+":",cur||RELAY_URL);
+    if(v!==null){try{v.trim()?localStorage.setItem("le_relay",v.trim()):localStorage.removeItem("le_relay")}catch(err){}proxyIdx=0;resetLive();loadTimetable(true);refreshLive(true)}
+  }
   else if(a==="key"){
     const cur=getKey();
     const v=prompt("Metrolinx GO Open Data API key\n(free at api.openmetrolinx.com → Registration)\n\nLeave blank to use the shared demo key:",cur===DEMO_KEY?"":cur);
@@ -1010,7 +1025,7 @@ document.addEventListener("visibilitychange",recheck);
 
 if("serviceWorker" in navigator){
   window.addEventListener("load",()=>{
-    navigator.serviceWorker.register("sw.js?v16",{updateViaCache:"none"}).then(reg=>{
+    navigator.serviceWorker.register("sw.js?v17",{updateViaCache:"none"}).then(reg=>{
       reg.update();
       // if a new worker takes over, reload once so the fresh page is shown immediately
       let reloaded=false;
