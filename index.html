@@ -189,7 +189,8 @@ async function fetchJson(url,timeout){
     const t0=Date.now(), rec={route:ROUTE[p],res:""}; d.tries.push(rec);
     let tm;
     try{
-      const u=PROXIES[p]?PROXIES[p]+encodeURIComponent(url):url;
+      // proxies cache answers, so a proxied request carries a unique stamp to force a fresh one
+      const u=PROXIES[p]?PROXIES[p]+encodeURIComponent(url+(url.includes("?")?"&":"?")+"_t="+Date.now()):url;
       const ctrl=new AbortController(); tm=setTimeout(()=>ctrl.abort(),timeout||7000);
       const r=await fetch(u,{cache:"no-store",signal:ctrl.signal});
       if(r.status===204){clearTimeout(tm);rec.res="204 no content";rec.ms=Date.now()-t0;return {}}   // valid, empty answer
@@ -220,17 +221,37 @@ const parseApiTime=s=>{
   return new Date(+m[1],+m[2]-1,+m[3],+m[4],+m[5],+(m[6]||0)).getTime();
 };
 
+// Metrolinx times are Toronto wall-clock times, so the app's clock is too — whatever time zone
+// the phone is set to. Every clock reading goes through torWall().
+const TZ="America/Toronto";
+let TZF=null;
+try{TZF=new Intl.DateTimeFormat("en-CA",{timeZone:TZ,hourCycle:"h23",year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit"})}catch(e){}
+function torWall(ms){
+  const dt=new Date(ms==null?Date.now():ms);
+  if(TZF){try{const p={};for(const x of TZF.formatToParts(dt))p[x.type]=x.value;
+    return {y:+p.year,mo:+p.month-1,d:+p.day,h:(+p.hour)%24,mi:+p.minute,s:+p.second}}catch(e){}}
+  return {y:dt.getFullYear(),mo:dt.getMonth(),d:dt.getDate(),h:dt.getHours(),mi:dt.getMinutes(),s:dt.getSeconds()};
+}
+// "2026-11-10 16:23:00" (Toronto wall clock) → real epoch ms
+function apiEpoch(s){
+  const m=String(s||"").match(/(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/); if(!m)return null;
+  const w=Date.UTC(+m[1],+m[2]-1,+m[3],+m[4],+m[5],+(m[6]||0));
+  const now=Math.floor(Date.now()/1000)*1000, n=torWall(now);
+  return w-(Date.UTC(n.y,n.mo,n.d,n.h,n.mi,n.s)-now);
+}
+const tTime=(ms,sec)=>{const w=torWall(ms),h=w.h%12===0?12:w.h%12;return `${h}:${String(w.mi).padStart(2,"0")}${sec?":"+String(w.s).padStart(2,"0"):""} ${w.h<12?"a.m.":"p.m."}`};
+
 // GO's service day runs past midnight: before 3 AM we are still on yesterday's timetable.
 // All times in the app are minutes since the service day's midnight (so 12:20 AM = 1460).
 function svc(){
-  const d=new Date();
-  const late=d.getHours()<3;
-  const b=new Date(d.getFullYear(),d.getMonth(),d.getDate()-(late?1:0));
+  const w=torWall();
+  const late=w.h<3;
+  const b=new Date(Date.UTC(w.y,w.mo,w.d-(late?1:0),12));
   const p2=n=>String(n).padStart(2,"0");
-  return {y:b.getFullYear(),mo:b.getMonth(),d:b.getDate(),dow:b.getDay(),
-    ymd:`${b.getFullYear()}${p2(b.getMonth()+1)}${p2(b.getDate())}`,
-    now:(late?1440:0)+d.getHours()*60+d.getMinutes()+d.getSeconds()/60,
-    label:b.toLocaleDateString("en-CA",{weekday:"short",month:"short",day:"numeric"})};
+  return {y:b.getUTCFullYear(),mo:b.getUTCMonth(),d:b.getUTCDate(),dow:b.getUTCDay(),
+    ymd:`${b.getUTCFullYear()}${p2(b.getUTCMonth()+1)}${p2(b.getUTCDate())}`,
+    now:(late?1440:0)+w.h*60+w.mi+w.s/60,
+    label:b.toLocaleDateString("en-CA",{timeZone:"UTC",weekday:"short",month:"short",day:"numeric"})};
 }
 function toSvcMin(s,sv){ // "2026-11-10 16:23:00" → minutes since the service day's midnight
   if(!s)return null;
@@ -403,7 +424,7 @@ function pairTrips(fromKey,toKey){
 
 // ════════ LIVE — departures, delays, platforms, train positions ════════
 const LIVE={ok:false,updated:0,ns:{},ub:{},veh:{},err:"connecting…",inflight:false,lastAttempt:0,started:0,seq:0,tried:false};
-function resetLive(){LIVE.ok=false;LIVE.ns={};LIVE.ub={};LIVE.veh={};LIVE.err="connecting…";LIVE.updated=0;LIVE.tried=false}
+function resetLive(){LIVE.got={};LIVE.ok=false;LIVE.ns={};LIVE.ub={};LIVE.veh={};LIVE.err="connecting…";LIVE.updated=0;LIVE.tried=false}
 
 async function refreshLive(force){
   if(LIVE.inflight&&!force&&Date.now()-LIVE.started<25000)return;   // a stuck request can't block forever
@@ -422,6 +443,17 @@ async function refreshLive(force){
       union?fetchJson(`${API_BASE}/ServiceUpdate/UnionDepartures/All?key=${key}`):Promise.reject(new Error("skip")),
     ]);
     if(stale())return;
+    // a proxy (or Metrolinx itself) can hand back an old copy: never treat a board stamped
+    // more than 3 minutes ago as live
+    const labs=[`Stop/NextService/${home}`,`Stop/NextService/${dest}`,"ServiceataGlance/Trains/All","ServiceUpdate/UnionDepartures/All"];
+    results.forEach((r,i)=>{
+      if(r.status!=="fulfilled")return;
+      const ts=apiEpoch(r.value&&r.value.Metadata&&r.value.Metadata.TimeStamp);
+      if(ts&&Date.now()-ts>3*60000){
+        if(DIAG[labs[i]])DIAG[labs[i]].stale="ignored: old copy stamped "+tTime(ts,true);
+        results[i]={status:"rejected",reason:new Error("stale")};
+      }
+    });
     const ns={},ub={},veh={};
     // next departures at each of our two stations — scheduled time, live time, platform
     [home,dest].forEach((stopKey,ri)=>{
@@ -471,7 +503,20 @@ async function refreshLive(force){
     nt("ServiceUpdate/UnionDepartures/All",Object.keys(ub).length+" "+line+" trains read");
     nt("ServiceataGlance/Trains/All",Object.keys(veh).length+" "+line+" trains read");
     const reached=results.filter(r=>r.status==="fulfilled").length;
-    if(reached){LIVE.ok=true;LIVE.updated=Date.now();LIVE.ns=ns;LIVE.ub=ub;LIVE.veh=veh;LIVE.err=""}
+    if(reached){
+      // one request failing must not wipe what the others still know: keep that source's
+      // last good answer for up to 2 minutes, so times don't flip back and forth
+      const now=Date.now(), got={...(LIVE.got||{})}, keep=k=>got[k]&&now-got[k]<120000;
+      [home,dest].forEach((k,i)=>{
+        if(results[i].status==="fulfilled")got["ns"+k]=now;
+        else if(keep("ns"+k)&&LIVE.ns[k])ns[k]=LIVE.ns[k];
+        else delete ns[k];
+      });
+      let vehOut=veh,ubOut=ub;
+      if(results[2].status==="fulfilled")got.veh=now; else if(keep("veh"))vehOut=LIVE.veh;
+      if(results[3].status==="fulfilled")got.ub=now; else if(union&&keep("ub"))ubOut=LIVE.ub;
+      LIVE.got=got;LIVE.ok=true;LIVE.updated=now;LIVE.ns=ns;LIVE.ub=ubOut;LIVE.veh=vehOut;LIVE.err="";
+    }
     else{LIVE.ok=false;LIVE.err="can't reach Metrolinx"}
   }catch(e){if(!stale()){LIVE.ok=false;LIVE.err="refresh failed"}}
   finally{if(token===LIVE.seq){LIVE.inflight=false;LIVE.tried=true;render()}}
@@ -588,8 +633,8 @@ function displayStops(trip,fromKey,toKey){
 
 // ════════ analysis ════════
 const pad=n=>String(n).padStart(2,"0");
-const fmt12=m=>{const h=Math.floor(m/60)%24,mm=Math.round(m%60);return `${h%12===0?12:h%12}:${pad(mm)}`};
-const ampm=m=>Math.floor(m/60)%24<12?"AM":"PM";
+const fmt12=m=>{m=Math.round(m);const h=Math.floor(m/60)%24,mm=m%60;return `${h%12===0?12:h%12}:${pad(mm)}`};
+const ampm=m=>Math.floor(Math.round(m)/60)%24<12?"AM":"PM";
 const cd=mins=>{const w=Math.floor(mins),s=Math.floor((mins-w)*60);return `${w}:${pad(s)}`};
 
 function analyze(trip,fromKey,toKey,now,delayMin,veh){
@@ -667,7 +712,6 @@ function render(force){
   if(S.sim===null&&Date.now()-(LIVE.lastAttempt||0)>(LIVE.ok?20000:10000))refreshLive();
   loadTimetable();
 
-  const d=new Date();
   const sv=svc();
   const now=S.sim!==null?S.sim:sv.now;
   const liveAge=LIVE.updated?Math.round((Date.now()-LIVE.updated)/1000):null;
@@ -690,7 +734,7 @@ function render(force){
   const lastDeparted=departed.length?departed[departed.length-1]:null;
   const anchorId=next?next.id:(lastDeparted?lastDeparted.id:(trips.length?trips[0].id:null));
 
-  const clock=S.sim!==null?`${fmt12(now)}:00 ${ampm(now)}`:d.toLocaleTimeString("en-CA",{hour:"numeric",minute:"2-digit",second:"2-digit"});
+  const clock=S.sim!==null?`${fmt12(now)}:00 ${ampm(now)}`:tTime(Date.now(),true);
   const corridor=stripCorridor(fromKey,toKey);
 
   let pill,pillColor;
@@ -701,7 +745,7 @@ function render(force){
   else{pill="NO LIVE";pillColor="#FF8A6A"}
 
   // where the times on screen come from, and when that source was last checked
-  const hm=ms=>new Date(ms).toLocaleTimeString("en-CA",{hour:"numeric",minute:"2-digit"});
+  const hm=ms=>tTime(ms);
   const retry=`<span data-action="retrysched" style="text-decoration:underline;cursor:pointer">Check now</span> · <span data-action="diag" style="text-decoration:underline;cursor:pointer">Why?</span>`;
   let srcHtml="";
   if(S.sim!==null)srcHtml=`<div class="srcline">Preview of a different time of day — not live.</div>`;
@@ -776,7 +820,7 @@ function render(force){
           </select>
         </div>
         <div style="display:flex;align-items:center;gap:8px">
-          <span class="verstamp">v15</span>
+          <span class="verstamp">v16</span>
           <span class="miniclock">${clock}</span>
           <div class="live" style="color:${pillColor}"><span class="dot" style="background:${pillColor}"></span>${pill}</div>
         </div>
@@ -867,12 +911,12 @@ function render(force){
   const usingDemo=getKey()===DEMO_KEY;
   let diagHtml="";
   if(S.diag){
-    const hms=ms=>new Date(ms).toLocaleTimeString("en-CA",{hour:"numeric",minute:"2-digit",second:"2-digit"});
+    const hms=ms=>tTime(ms,true);
     const labs=Object.keys(DIAG).sort((a,b)=>DIAG[b].at-DIAG[a].at);
-    diagHtml=`<div class="diag"><b>Connection check</b> · build v15 · ${hms(Date.now())}<br>
+    diagHtml=`<div class="diag"><b>Connection check</b> · build v16 · ${hms(Date.now())}<br>
       timetable: ${esc(TT.src)}${TT.via?" via "+esc(TT.via):""}${TT.fetched?" · got "+hms(TT.fetched):""}${TT.err?" · error: "+esc(TT.err):""}<br>
       live board: ${LIVE.ok?"ok · got "+hms(LIVE.updated):esc(LIVE.err)} · key: ${usingDemo?"shared demo":"your own"} · ${typeof navigator!=="undefined"&&navigator.onLine===false?"phone offline":"phone online"}
-      ${labs.map(l=>`<div class="dg"><u>${esc(l)}</u> · ${hms(DIAG[l].at)}<br>${DIAG[l].tries.map(t=>`${esc(t.route)}: ${esc(t.res||"waiting…")}${t.ms!==undefined?" ("+t.ms+" ms)":""}`).join("<br>")}${DIAG[l].note?"<br>→ "+esc(DIAG[l].note):""}</div>`).join("")}
+      ${labs.map(l=>`<div class="dg"><u>${esc(l)}</u> · ${hms(DIAG[l].at)}<br>${DIAG[l].tries.map(t=>`${esc(t.route)}: ${esc(t.res||"waiting…")}${t.ms!==undefined?" ("+t.ms+" ms)":""}`).join("<br>")}${DIAG[l].note?"<br>→ "+esc(DIAG[l].note):""}${DIAG[l].stale?"<br>⚠ "+esc(DIAG[l].stale):""}</div>`).join("")}
       <button class="pastbtn" data-action="retrysched" style="margin-top:8px">Check again</button> <button class="pastbtn" data-action="diag" style="margin-top:8px">Close</button></div>`;
   }
   const prevScroll=list.scrollTop;
@@ -899,7 +943,7 @@ function render(force){
         <button data-action="diag" style="border:1px solid var(--line);background:var(--card);color:var(--sub)">Connection check</button>
         <button data-action="key" style="border:1px solid var(--line);background:var(--card);color:var(--sub)">⚙ API key${usingDemo?" (demo)":""}</button>
       </div>
-      <p class="disclaimer">Build v15 (2026-11-10). Every time on screen comes from Metrolinx's GO Open Data feed (the one behind gotracker.ca): today's timetable is re-checked on every launch and every 15 minutes; departures, delays, platforms and train positions every 20 seconds. If Metrolinx can't be reached the app says so and marks any fallback times <b>unverified</b>.${usingDemo?" Using the shared demo key — register a free key at api.openmetrolinx.com and add it via ⚙.":""}</p>
+      <p class="disclaimer">Build v16 (2026-12-21). Every time on screen comes from Metrolinx's GO Open Data feed (the one behind gotracker.ca): today's timetable is re-checked on every launch and every 15 minutes; departures, delays, platforms and train positions every 20 seconds. If Metrolinx can't be reached the app says so and marks any fallback times <b>unverified</b>.${usingDemo?" Using the shared demo key — register a free key at api.openmetrolinx.com and add it via ⚙.":""}</p>
     </div>`;
 
   // anchor: open the list at the last departed train, history hidden above
@@ -966,7 +1010,7 @@ document.addEventListener("visibilitychange",recheck);
 
 if("serviceWorker" in navigator){
   window.addEventListener("load",()=>{
-    navigator.serviceWorker.register("sw.js?v15",{updateViaCache:"none"}).then(reg=>{
+    navigator.serviceWorker.register("sw.js?v16",{updateViaCache:"none"}).then(reg=>{
       reg.update();
       // if a new worker takes over, reload once so the fresh page is shown immediately
       let reloaded=false;
